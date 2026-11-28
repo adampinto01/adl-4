@@ -1,0 +1,4 @@
+supertux_data/
+supertux_data.zip
+__pycache__/
+*.pyc
