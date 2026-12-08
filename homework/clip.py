@@ -3,6 +3,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision as tv
 from peft import LoraConfig, TaskType, get_peft_model
 from PIL import Image
@@ -68,7 +69,7 @@ class CaptionDatasetForTraining(Dataset):
         self.image_processor = tv.transforms.Compose(
             [
                 tv.transforms.Resize(192),
-                tv.transforms.RandomResizedCrop(192, scale=(0.5, 1.0)),
+                tv.transforms.CenterCrop(192),
                 tv.transforms.ToTensor(),
                 tv.transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
             ]
@@ -96,19 +97,35 @@ class CaptionDatasetForTraining(Dataset):
 
 class CLIP(nn.Module):
     def __init__(
-        self, vision_encoder: nn.Module, text_encoder: nn.Module, proj_dim: int = 64, temperature: float = 0.07
+        self, vision_encoder: nn.Module, text_encoder: nn.Module, proj_dim: int = 512, temperature: float = 0.07
     ):
         super().__init__()
         self.vision_encoder = vision_encoder
         self.text_encoder = text_encoder
-        # TODO: implement the rest components
-        raise NotImplementedError("Not implemented")
+        self.vision_projection = nn.Linear(vision_encoder.config.hidden_size, proj_dim, bias=False)
+        self.text_projection = nn.Linear(text_encoder.config.hidden_size, proj_dim, bias=False)
+        # learnable inverse temperature, stored as a log
+        self.logit_scale = nn.Parameter(torch.tensor(1.0 / temperature).log())
 
     def encode_image(self, image: torch.Tensor) -> torch.Tensor:
-        return self.vision_encoder(image)
+        dtype = self.vision_encoder.embeddings.patch_embedding.weight.dtype
+        hidden = self.vision_encoder(image.to(dtype)).last_hidden_state
+        pooled = hidden.mean(dim=1).to(self.vision_projection.weight.dtype)
+        return F.normalize(self.vision_projection(pooled).float(), dim=-1)
 
-    def encode_text(self, text: str) -> torch.Tensor:
-        return self.text_encoder(text)
+    def encode_text(self, input_ids: torch.Tensor, attention_mask: torch.Tensor = None) -> torch.Tensor:
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+        # explicit positions make the result independent of the padding side
+        position_ids = (attention_mask.cumsum(dim=1) - 1).clamp(min=0)
+        hidden = self.text_encoder(
+            input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids, use_cache=False
+        ).last_hidden_state
+        # take the last non-padding token (EOS)
+        last = input_ids.shape[1] - 1 - attention_mask.flip(1).argmax(dim=1)
+        pooled = hidden[torch.arange(len(input_ids), device=input_ids.device), last]
+        pooled = pooled.to(self.text_projection.weight.dtype)
+        return F.normalize(self.text_projection(pooled).float(), dim=-1)
 
     def save_pretrained(self, save_directory: str, **kwargs):
         """Customize save method, save additional parameters"""
@@ -131,7 +148,7 @@ class CLIP(nn.Module):
             for name, param in self.named_parameters():
                 if "vision_encoder." in name or "text_encoder." in name:
                     continue
-                param.data = additional_state_dict[name]
+                param.data.copy_(additional_state_dict[name])
 
     def set_trainable_parameters(self):
         for name, param in self.named_parameters():
@@ -169,18 +186,12 @@ class CLIP(nn.Module):
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Forward pass for the CLIP model.
-        Args:
-            pixel_values: The pixel values of the image.
-            input_ids: The input ids of the text.
-            attention_mask: The attention mask of the text.
-            labels: The labels for the text features.
-            (NOTE: you don't need to use the variable `labels`, this is just for compatibility with the Trainer class)
-            (Hint: refer to returned values of the __getitem__ method in the CaptionDatasetForTraining class)
         Returns:
-            TODO: think about the what values should be returned
+            Normalized image features, normalized text features and the logit scale.
         """
-        raise NotImplementedError("Not implemented")
+        image_features = self.encode_image(pixel_values)
+        text_features = self.encode_text(input_ids, attention_mask)
+        return image_features, text_features, self.logit_scale.exp().clamp(max=100)
 
 
 def compute_clip_loss(
@@ -189,17 +200,19 @@ def compute_clip_loss(
     num_items_in_batch: int | None = None,
 ) -> torch.Tensor:
     """
-    Compute the loss for the CLIP model.
-    Args:
-        outputs: A tuple containing the outputs of CLIP.forward().
-        labels: The labels for the text features.
-        (NOTE: you don't need to use the variable `labels`, this is just for compatibility with the Trainer class)
-        num_items_in_batch: The number of items in the batch.
-        (NOTE: you don't need to use the variable `num_items_in_batch`, this is just for compatibility with Trainer)
-    Returns:
-        The loss for the CLIP model.
+    Symmetric contrastive loss. Many images share a caption (e.g. the track name),
+    so every identical caption in the batch counts as a positive.
     """
-    raise NotImplementedError("Not implemented")
+    image_features, text_features, logit_scale = outputs
+    logits = logit_scale * image_features @ text_features.T
+
+    # captions in different batches may be padded differently, but not within one batch
+    same = (labels[:, None, :] == labels[None, :, :]).all(dim=-1).float()
+    targets = same / same.sum(dim=1, keepdim=True)
+
+    image_loss = F.cross_entropy(logits, targets)
+    text_loss = F.cross_entropy(logits.T, targets)
+    return (image_loss + text_loss) / 2
 
 
 def get_target_modules_for_lora(model: nn.Module) -> list[str]:
@@ -218,12 +231,13 @@ def get_target_modules_for_lora(model: nn.Module) -> list[str]:
 
 def train(
     data_dir: Path | None = None,
-    output_dir: str = "clip",
-    num_train_epochs: float = 0.05,  # for debugging purpose, increase this once the dry run works
-    per_device_train_batch_size: int = 1024,
+    train_dataset_name: str = "train",
+    output_dir: str = "clip_model",
+    num_train_epochs: float = 1,
+    per_device_train_batch_size: int = 256,
     gradient_accumulation_steps: int = 1,
     learning_rate: float = 5e-4,
-    num_workers: int = 16,
+    num_workers: int = 4,
 ):
     vlm = BaseVLM()
 
@@ -259,7 +273,7 @@ def train(
     model.enable_input_require_grads()
 
     # load dataset
-    train_dataset = CaptionDataset("train", data_dir)
+    train_dataset = CaptionDataset(train_dataset_name, data_dir)
     train_dataset = CaptionDatasetForTraining(train_dataset, processor)
 
     training_args = TrainingArguments(

@@ -1,28 +1,57 @@
+import json
 from pathlib import Path
 
 import fire
 from matplotlib import pyplot as plt
 
-from .generate_qa import draw_detections, extract_frame_info
+from .generate_qa import draw_detections, extract_frame_info, extract_kart_objects, extract_track_info
 
 
 def generate_caption(info_path: str, view_index: int, img_width: int = 150, img_height: int = 100) -> list:
     """
     Generate caption for a specific view.
     """
-    # 1. Ego car
-    # {kart_name} is the ego car.
+    karts = extract_kart_objects(info_path, view_index, img_width, img_height)
+    ego = next((k for k in karts if k["is_center_kart"]), None)
+    if ego is None:
+        return []
 
-    # 2. Counting
-    # There are {num_karts} karts in the scenario.
+    captions = [
+        f"{ego['kart_name']} is the ego car.",
+        f"There are {len(karts)} karts in the scene.",
+        f"The track is {extract_track_info(info_path)}.",
+    ]
+    ex, ey = ego["center"]
+    for kart in karts:
+        if kart is ego:
+            continue
+        x, y = kart["center"]
+        captions.append(f"{kart['kart_name']} is {'left' if x < ex else 'right'} of the ego car.")
+        captions.append(f"{kart['kart_name']} is {'in front of' if y < ey else 'behind'} the ego car.")
+    return captions
 
-    # 3. Track name
-    # The track is {track_name}.
 
-    # 4. Relative position
-    # {kart_name} is {position} of the ego car.
+def generate_dataset(data_dir: str = "data", split: str = "train", output_name: str = "generated_captions.json"):
+    """
+    Write captions for every view in data_dir/split to data_dir/split/<output_name>.
+    """
+    split_dir = Path(data_dir) / split
+    all_captions = []
+    for info_file in sorted(split_dir.glob("*_info.json")):
+        base_name = info_file.stem.replace("_info", "")
+        with open(info_file) as f:
+            num_views = len(json.load(f)["detections"])
+        for view_index in range(num_views):
+            image_name = f"{base_name}_{view_index:02d}_im.jpg"
+            if not (split_dir / image_name).exists():
+                continue
+            for caption in generate_caption(str(info_file), view_index):
+                all_captions.append({"image_file": f"{split}/{image_name}", "caption": caption})
 
-    raise NotImplementedError("Not implemented")
+    out_path = split_dir / output_name
+    with open(out_path, "w") as f:
+        json.dump(all_captions, f)
+    print(f"Wrote {len(all_captions)} captions to {out_path}")
 
 
 def check_caption(info_file: str, view_index: int):
@@ -56,7 +85,7 @@ You probably need to add additional commands to Fire below.
 
 
 def main():
-    fire.Fire({"check": check_caption})
+    fire.Fire({"check": check_caption, "generate": generate_dataset})
 
 
 if __name__ == "__main__":

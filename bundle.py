@@ -2,7 +2,7 @@ import argparse
 import zipfile
 from pathlib import Path
 
-BLACKLIST = ["__pycache__", ".pyc", ".ipynb"]
+BLACKLIST = ["__pycache__", ".pyc", ".ipynb", "checkpoint-", "tensorboard", "events.out"]
 MAXSIZE_MB = 40
 
 
